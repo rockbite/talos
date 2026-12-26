@@ -92,6 +92,7 @@ import static com.talosvfx.talos.editor.layouts.LayoutGrid.LayoutJsonStructure;
 public class AssetRepository extends BaseAssetRepository implements Observer {
 
     private static final Logger logger = LoggerFactory.getLogger(AssetRepository.class);
+    private static final String EXPORT_MANIFEST_NAME = "assetExport.json";
     public static final AssetNameFieldFilter ASSET_NAME_FIELD_FILTER = new AssetNameFieldFilter();
 
     private ObjectMap<GameAssetType, ObjectMap<String, GameAsset<?>>> identifierGameAssetMap = new ObjectMap<>();
@@ -608,14 +609,15 @@ public class AssetRepository extends BaseAssetRepository implements Observer {
 
         gameAssetExportStructure.sceneData = RuntimeContext.getInstance().sceneData;
 
-        if (settings.getExportPathHandle().child("assetExport.json").exists()) {
-            Toasts.getInstance().showInfoToast("Cleaning export directory");
-            // remove everything except assetExport.json, because we
-            // need it asset packing optimization
-            FileHandle[] toRemove = settings.getExportPathHandle().list((file, s) -> !s.equals("assetExport.json"));
-            for (FileHandle handle : toRemove) {
-                handle.delete();
-            }
+        // Validate the destination before doing any work. A non-empty directory without
+        // a Talos export manifest is never safe to clean automatically.
+        final ObjectSet<String> previousExportDirectories;
+        try {
+            previousExportDirectories = getPreviousExportDirectories(settings.getExportPathHandle());
+        } catch (IllegalStateException e) {
+            logger.warn("Refusing unsafe project export", e);
+            Toasts.getInstance().showErrorToast(e.getMessage());
+            return;
         }
 
         if (settings.isForceExportAll()) {
@@ -860,9 +862,9 @@ public class AssetRepository extends BaseAssetRepository implements Observer {
             startOptimizedExport(gameAssetsToExport, settings, gameAssetExportStructure, new Runnable() {
                 @Override
                 public void run () {
-                    exportToTargetDir(gameAssetsToExport, settings, gameAssetExportStructure);
+                    exportToTargetDir(gameAssetsToExport, settings, gameAssetExportStructure, previousExportDirectories);
 
-                    FileHandle assetRepoExportFile = settings.getExportPathHandle().child("assetExport.json");
+                    FileHandle assetRepoExportFile = settings.getExportPathHandle().child(EXPORT_MANIFEST_NAME);
                     assetRepoExportFile.writeString(json.toJson(gameAssetExportStructure), false);
 
                     Toasts.getInstance().showInfoToast("Optimized export completed");
@@ -872,9 +874,9 @@ public class AssetRepository extends BaseAssetRepository implements Observer {
             });
 
         } else {
-            exportToTargetDir(gameAssetsToExport, settings, gameAssetExportStructure);
+            exportToTargetDir(gameAssetsToExport, settings, gameAssetExportStructure, previousExportDirectories);
 
-            FileHandle assetRepoExportFile = settings.getExportPathHandle().child("assetExport.json");
+            FileHandle assetRepoExportFile = settings.getExportPathHandle().child(EXPORT_MANIFEST_NAME);
             assetRepoExportFile.writeString(json.toJson(gameAssetExportStructure), false);
 
             Notifications.quickFire(ExportCompleteEvent.class);
@@ -998,10 +1000,52 @@ public class AssetRepository extends BaseAssetRepository implements Observer {
     }
 
 
-    private void exportToTargetDir (ObjectSet<GameAsset<?>> gameAssetsToExport, AssetRepositoryCatalogueExportOptions settings, GameAssetsExportStructure gameAssetExportStructure) {
+    private ObjectSet<String> getPreviousExportDirectories (FileHandle exportPathHandle) {
+        ObjectSet<String> directories = new ObjectSet<>();
+
+        if (!exportPathHandle.exists()) {
+            return directories;
+        }
+        if (!exportPathHandle.isDirectory()) {
+            throw new IllegalStateException("Export path is not a directory: " + exportPathHandle.path());
+        }
+
+        FileHandle exportManifest = exportPathHandle.child(EXPORT_MANIFEST_NAME);
+        FileHandle[] entries = exportPathHandle.list();
+        if (!exportManifest.exists()) {
+            if (entries.length > 0) {
+                throw new IllegalStateException("Export directory must be empty or contain assetExport.json: " + exportPathHandle.path());
+            }
+            return directories;
+        }
+
+        final GameAssetsExportStructure previousExport;
+        try {
+            previousExport = json.fromJson(GameAssetsExportStructure.class, exportManifest);
+        } catch (Exception e) {
+            throw new IllegalStateException("Cannot safely clean export directory because assetExport.json is invalid: " + exportManifest.path(), e);
+        }
+
+        if (previousExport == null || previousExport.gameAssets == null) {
+            throw new IllegalStateException("Cannot safely clean export directory because assetExport.json has no asset list: " + exportManifest.path());
+        }
+
+        for (GameAssetExportStructure asset : previousExport.gameAssets) {
+            if (asset != null && asset.type != null) {
+                directories.add(asset.type.name());
+            }
+        }
+
+        return directories;
+    }
+
+    private void exportToTargetDir (ObjectSet<GameAsset<?>> gameAssetsToExport, AssetRepositoryCatalogueExportOptions settings, GameAssetsExportStructure gameAssetExportStructure, ObjectSet<String> previousExportDirectories) {
         FileHandle exportPathHandle = settings.getExportPathHandle();
-        if (exportPathHandle.exists()) {
-            exportPathHandle.deleteDirectory();
+        for (String directoryName : previousExportDirectories) {
+            FileHandle generatedDirectory = exportPathHandle.child(directoryName);
+            if (generatedDirectory.exists()) {
+                generatedDirectory.deleteDirectory();
+            }
         }
 
         for (GameAsset<?> gameAsset : gameAssetsToExport) {
